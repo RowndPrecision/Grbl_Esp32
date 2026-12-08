@@ -125,15 +125,13 @@ void saveLimitsTaskFunction(void* pvParameters) {
                 if (bitnum_istrue(pinMask, axis) && isAxisValid(axis)) {
                     if (bitnum_istrue(movingAxes, axis)) {
                         if (bitnum_istrue(dirBits, axis)) {
-                            if (bit_isfalse(limit_axis_move_positive->get(), bit(axis)) &&
-                                bit_isfalse(limit_axis_move_negative->get(), bit(axis))) {
+                            if (bit_isfalse(limit_axis_move_positive->get(), bit(axis)) && bit_isfalse(limit_axis_move_negative->get(), bit(axis))) {
                                 limit_axis_move_negative->setAxis(axis, true);
                                 limit_axis_move_positive->setAxis(axis, false);
                                 bit_true(is_limit, bit(axis));
                             }
                         } else {
-                            if (bit_isfalse(limit_axis_move_negative->get(), bit(axis)) &&
-                                bit_isfalse(limit_axis_move_positive->get(), bit(axis))) {
+                            if (bit_isfalse(limit_axis_move_negative->get(), bit(axis)) && bit_isfalse(limit_axis_move_positive->get(), bit(axis))) {
                                 limit_axis_move_negative->setAxis(axis, false);
                                 limit_axis_move_positive->setAxis(axis, true);
                                 bit_true(is_limit, bit(axis));
@@ -636,9 +634,34 @@ void limitCheckTask(void* pvParameters) {
         }
         plan_block_t* currentBlock = plan_get_current_block();
         uint32_t      dirSnapshot  = packBlockDirectionSnapshot(currentBlock);
-        vTaskDelay(DEBOUNCE_PERIOD / portTICK_PERIOD_MS);  // delay a while
-        AxisMask switch_state;
-        switch_state = limits_get_state();
+
+        AxisMask switch_state       = 0;
+        int      debounce_counter   = 0;
+        bool     debounce_confirmed = false;
+
+        for (int debounce_idx = 0; debounce_idx < DEBOUNCE_PERIOD; debounce_idx++) {
+            vTaskDelay(MAX(1, 1 / portTICK_PERIOD_MS));  // delay a while
+
+            switch_state = limits_get_state();
+
+            if (bit_istrue(switch_state, bit(axis))) {
+                debounce_counter++;
+            } else {
+                debounce_counter--;
+                if (debounce_counter < 0) {
+                    debounce_counter = 0;  // Prevent negative counter
+                }
+            }
+
+            if (debounce_counter >= DEBOUNCE_COUNT_TRIGGER) {
+                debounce_confirmed = true;
+                break;  // Exit loop if debounce threshold is reached
+            }
+        }
+        if (!debounce_confirmed) {
+            continue;  // Debounce period ended without reaching threshold
+        }
+
         maskToString(switch_state, msg);
         if (rownd_verbose_enable->get()) {
             grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "Switches: %s, axis: %c", msg, "XYZABC"[axis]);
@@ -686,7 +709,7 @@ void limitCheckTask(void* pvParameters) {
                 mc_reset();                                // Initiate system kill.
                 sys_rt_exec_alarm = ExecAlarm::HardLimit;  // Indicate hard limit critical event
                 if (saveLimitsTaskHandle != NULL) {
-                    vTaskDelay(DEBOUNCE_PERIOD / portTICK_PERIOD_MS);  // delay a while
+                    vTaskDelay(DEBOUNCE_COUNT_TRIGGER / portTICK_PERIOD_MS);  // delay a while
                     xTaskNotify(saveLimitsTaskHandle, dirSnapshot, eSetValueWithOverwrite);
                 }
             }
