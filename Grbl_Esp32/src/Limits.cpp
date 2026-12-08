@@ -82,13 +82,37 @@ void IRAM_ATTR isr_limit_switches(void* arg) {
     }
 }
 
-plan_block_t* dirBlock = NULL;
+static constexpr uint32_t LIMIT_DIR_SNAPSHOT_VALID = (1UL << 31);
+
+// Pack active moving-axis and direction bits from a planner block into a task-notification word.
+static uint32_t packBlockDirectionSnapshot(const plan_block_t* block) {
+    uint8_t movingAxes = 0;
+    uint8_t dirBits    = 0;
+    if (block != NULL) {
+        auto n_axis = number_axis->get();
+        for (int axis = 0; axis < n_axis; axis++) {
+            if (block->steps[axis] != 0) {
+                movingAxes |= bit(axis);
+            }
+        }
+        dirBits = block->direction_bits;
+    }
+    return LIMIT_DIR_SNAPSHOT_VALID | (static_cast<uint32_t>(dirBits) << 8) | static_cast<uint32_t>(movingAxes);
+}
+
 // Define the saveLimits task function
 void saveLimitsTaskFunction(void* pvParameters) {
     while (true) {
-        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);  // Wait for notification from ISR
+        uint32_t notifyVal = 0;
+        xTaskNotifyWait(0, 0xFFFFFFFFUL, &notifyVal, portMAX_DELAY);  // Wait for notification
 
         delay(10);
+
+        if ((notifyVal & LIMIT_DIR_SNAPSHOT_VALID) == 0) {
+            notifyVal = packBlockDirectionSnapshot(plan_get_current_block());
+        }
+        uint8_t movingAxes = static_cast<uint8_t>(notifyVal & 0xFF);
+        uint8_t dirBits    = static_cast<uint8_t>((notifyVal >> 8) & 0xFF);
 
         // Check limit pin state.
         AxisMask pinMask = limits_get_state();
@@ -99,17 +123,17 @@ void saveLimitsTaskFunction(void* pvParameters) {
             auto     n_axis       = number_axis->get();
             for (int axis = 0; axis < n_axis; axis++) {
                 if (bitnum_istrue(pinMask, axis) && isAxisValid(axis)) {
-                    if (dirBlock == NULL)
-                        dirBlock = plan_get_current_block();
-                    if (dirBlock != NULL && dirBlock->steps[axis] != 0) {
-                        if (bitnum_istrue(dirBlock->direction_bits, axis)) {
-                            if (bit_isfalse(limit_axis_move_positive->get(), bit(axis))) {
+                    if (bitnum_istrue(movingAxes, axis)) {
+                        if (bitnum_istrue(dirBits, axis)) {
+                            if (bit_isfalse(limit_axis_move_positive->get(), bit(axis)) &&
+                                bit_isfalse(limit_axis_move_negative->get(), bit(axis))) {
                                 limit_axis_move_negative->setAxis(axis, true);
                                 limit_axis_move_positive->setAxis(axis, false);
                                 bit_true(is_limit, bit(axis));
                             }
                         } else {
-                            if (bit_isfalse(limit_axis_move_negative->get(), bit(axis))) {
+                            if (bit_isfalse(limit_axis_move_negative->get(), bit(axis)) &&
+                                bit_isfalse(limit_axis_move_positive->get(), bit(axis))) {
                                 limit_axis_move_negative->setAxis(axis, false);
                                 limit_axis_move_positive->setAxis(axis, true);
                                 bit_true(is_limit, bit(axis));
@@ -144,7 +168,6 @@ void saveLimitsTaskFunction(void* pvParameters) {
         if (rownd_verbose_enable->get()) {
             grbl_msg_sendf(CLIENT_ALL, MsgLevel::Info, "LAMN: %s, LAMP %s", errorString(err1), errorString(err2));
         }
-        dirBlock = NULL;
     }
 }
 
@@ -608,9 +631,11 @@ void limitCheckTask(void* pvParameters) {
         char msg[10] = "";
 
         xQueueReceive(limit_sw_queue, &axis, portMAX_DELAY);  // block until receive queue
-        if (plan_get_block_buffer_available()) {
-            dirBlock = plan_get_current_block();
+        if (sys_rt_exec_alarm != ExecAlarm::None || (sys.state == State::Alarm && axis != REMOVABLE_AXIS_LIMIT) || sys.state == State::Homing) {
+            continue;
         }
+        plan_block_t* currentBlock = plan_get_current_block();
+        uint32_t      dirSnapshot  = packBlockDirectionSnapshot(currentBlock);
         vTaskDelay(DEBOUNCE_PERIOD / portTICK_PERIOD_MS);  // delay a while
         AxisMask switch_state;
         switch_state = limits_get_state();
@@ -619,6 +644,7 @@ void limitCheckTask(void* pvParameters) {
             grbl_msg_sendf(CLIENT_SERIAL, MsgLevel::Info, "Switches: %s, axis: %c", msg, "XYZABC"[axis]);
         }
         if (bit_istrue(switch_state, bit(axis))) {
+            xQueueReset(limit_sw_queue);  // discard bounce events queued during debounce
             if (bit_is_match(switch_state, bit(REMOVABLE_AXIS_LIMIT))) {
                 if (rownd_param_experimental_atc_detection->get()) {
                     if (!atc_connected->get()) {
@@ -637,7 +663,7 @@ void limitCheckTask(void* pvParameters) {
                         }
                         atc_connected->setBoolValue(true);  // auto detect?
                     } else {
-                        if (dirBlock == NULL) {
+                        if (currentBlock == NULL) {
                             gc_state.Rownd_special = true;
                             atc_connected->setBoolValue(false);  // auto detect?
                             gc_state.Rownd_special = false;
@@ -661,13 +687,7 @@ void limitCheckTask(void* pvParameters) {
                 sys_rt_exec_alarm = ExecAlarm::HardLimit;  // Indicate hard limit critical event
                 if (saveLimitsTaskHandle != NULL) {
                     vTaskDelay(DEBOUNCE_PERIOD / portTICK_PERIOD_MS);  // delay a while
-                    // Trigger the saveLimits task here
-                    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-                    vTaskNotifyGiveFromISR(saveLimitsTaskHandle, &xHigherPriorityTaskWoken);
-                    // If a higher priority task was woken, yield control
-                    if (xHigherPriorityTaskWoken == pdTRUE) {
-                        portYIELD_FROM_ISR();  // Correct usage without parameters
-                    }
+                    xTaskNotify(saveLimitsTaskHandle, dirSnapshot, eSetValueWithOverwrite);
                 }
             }
         }
